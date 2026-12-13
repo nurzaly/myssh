@@ -1,0 +1,25 @@
+workflows:
+  android-apk:
+    name: SSH Butang APK
+    instance_type: linux_x2
+    max_build_duration: 30
+    environment:
+      flutter: stable
+    scripts:
+      - name: Jana folder android (jika belum ada)
+        script: |
+          if [ ! -d android ]; then
+            flutter create --org my.nurzaly --project-name ssh_butang --platforms android .
+            rm -rf test
+          fi
+      - name: Tambah kebenaran INTERNET
+        script: |
+          M=android/app/src/main/AndroidManifest.xml
+          grep -q "android.permission.INTERNET" "$M" || \
+            sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' "$M"
+      - name: Ambil pakej
+        script: flutter pub get
+      - name: Build APK
+        script: flutter build apk --release
+    artifacts:
+      - build/app/outputs/flutter-apk/*.apk
