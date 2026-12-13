@@ -1,7 +1,7 @@
 workflows:
   android-apk:
     name: SSH Butang APK
-    instance_type: linux_x2
+    instance_type: mac_mini_m2
     max_build_duration: 30
     environment:
       flutter: stable
@@ -16,7 +16,8 @@ workflows:
         script: |
           M=android/app/src/main/AndroidManifest.xml
           grep -q "android.permission.INTERNET" "$M" || \
-            sed -i 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' "$M"
+            perl -0pi -e 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' "$M"
+          grep -n "INTERNET" "$M"
       - name: Ambil pakej
         script: flutter pub get
       - name: Build APK
