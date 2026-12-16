@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
@@ -38,6 +40,25 @@ Future<bool> _confirm(BuildContext context,
     ),
   );
   return ok == true;
+}
+
+/// Saiz maksimum output yang disimpan/dipapar (aksara).
+const maxOutputChars = 200 * 1024;
+
+/// Simpan hanya [max] aksara terakhir [text], dipotong pada permulaan baris
+/// jika boleh. Pulangkan null jika tidak perlu dipotong.
+String? keepTail(String text, int max) {
+  if (text.length <= max) return null;
+  var start = text.length - max;
+  final nl = text.indexOf('\n', start);
+  if (nl >= 0 && nl < text.length - 1) start = nl + 1;
+  return text.substring(start);
+}
+
+/// Pengesah port: nombor bulat 1–65535.
+String? validatePort(String? v) {
+  final p = int.tryParse((v ?? '').trim());
+  return (p == null || p < 1 || p > 65535) ? 'Port 1–65535' : null;
 }
 
 /// Arahan contoh yang ditambah automatik untuk server baru.
@@ -319,6 +340,9 @@ class _ServerFormScreenState extends State<ServerFormScreen> {
   late String? _fingerprint = widget.server?.hostFingerprint;
   bool _showPass = false;
 
+  /// Elak simpan/padam dua kali jika butang ditekan berulang kali.
+  bool _busy = false;
+
   bool get _editing => widget.server != null;
 
   @override
@@ -330,7 +354,7 @@ class _ServerFormScreenState extends State<ServerFormScreen> {
   }
 
   Future<void> _save() async {
-    if (!_form.currentState!.validate()) return;
+    if (_busy || !_form.currentState!.validate()) return;
     final old = widget.server;
     final host = _host.text.trim();
     final port = int.parse(_port.text.trim());
@@ -350,19 +374,32 @@ class _ServerFormScreenState extends State<ServerFormScreen> {
       hostFingerprint: _fingerprint,
       commands: old?.commands ?? presetCommands(),
     );
+    setState(() => _busy = true);
     final ok = await _trySave(context, () => ServerRepo.instance.upsert(s));
-    if (ok && mounted) Navigator.pop(context);
+    if (!mounted) return;
+    if (ok) {
+      Navigator.pop(context);
+    } else {
+      setState(() => _busy = false);
+    }
   }
 
   Future<void> _delete() async {
+    if (_busy) return;
     final ok = await _confirm(context,
         title: 'Padam server ini?',
         body: 'Semua butang arahannya juga akan dipadam.',
         action: 'Padam');
-    if (!ok || !mounted) return;
+    if (!ok || !mounted || _busy) return;
+    setState(() => _busy = true);
     final done = await _trySave(
         context, () => ServerRepo.instance.remove(widget.server!.id));
-    if (done && mounted) Navigator.popUntil(context, (r) => r.isFirst);
+    if (!mounted) return;
+    if (done) {
+      Navigator.popUntil(context, (r) => r.isFirst);
+    } else {
+      setState(() => _busy = false);
+    }
   }
 
   String? _required(String? v) =>
@@ -376,7 +413,9 @@ class _ServerFormScreenState extends State<ServerFormScreen> {
         actions: [
           if (_editing)
             IconButton(
-                icon: const Icon(Icons.delete_outline), onPressed: _delete),
+                tooltip: 'Padam server',
+                icon: const Icon(Icons.delete_outline),
+                onPressed: _busy ? null : _delete),
         ],
       ),
       body: Form(
@@ -407,8 +446,7 @@ class _ServerFormScreenState extends State<ServerFormScreen> {
                   controller: _port,
                   decoration: const InputDecoration(labelText: 'Port'),
                   keyboardType: TextInputType.number,
-                  validator: (v) =>
-                      int.tryParse(v ?? '') == null ? 'Tak sah' : null,
+                  validator: validatePort,
                 ),
               ),
             ]),
@@ -469,7 +507,7 @@ class _ServerFormScreenState extends State<ServerFormScreen> {
             ],
             const SizedBox(height: 24),
             FilledButton.icon(
-              onPressed: _save,
+              onPressed: _busy ? null : _save,
               icon: const Icon(Icons.save),
               label: const Text('Simpan'),
             ),
@@ -496,6 +534,7 @@ class _CommandFormScreenState extends State<CommandFormScreen> {
   late final _label = TextEditingController(text: widget.command?.label);
   late final _cmd = TextEditingController(text: widget.command?.command);
   late bool _needConfirm = widget.command?.confirm ?? false;
+  bool _busy = false;
 
   @override
   void dispose() {
@@ -505,7 +544,7 @@ class _CommandFormScreenState extends State<CommandFormScreen> {
   }
 
   Future<void> _save() async {
-    if (!_form.currentState!.validate()) return;
+    if (_busy || !_form.currentState!.validate()) return;
     final s = ServerRepo.instance.byId(widget.serverId);
     if (s == null) return;
     final updated = SshCommand(
@@ -521,11 +560,13 @@ class _CommandFormScreenState extends State<CommandFormScreen> {
     } else {
       s.commands.add(updated);
     }
+    setState(() => _busy = true);
     final ok = await _trySave(context, () => ServerRepo.instance.upsert(s));
     if (!ok) {
       s.commands
         ..clear()
         ..addAll(before);
+      if (mounted) setState(() => _busy = false);
       return;
     }
     if (mounted) Navigator.pop(context);
@@ -569,7 +610,7 @@ class _CommandFormScreenState extends State<CommandFormScreen> {
             ),
             const SizedBox(height: 24),
             FilledButton.icon(
-              onPressed: _save,
+              onPressed: _busy ? null : _save,
               icon: const Icon(Icons.save),
               label: const Text('Simpan'),
             ),
@@ -592,7 +633,14 @@ class RunScreen extends StatefulWidget {
 }
 
 class _RunScreenState extends State<RunScreen> {
-  final _out = StringBuffer();
+  /// Output yang dipapar (maksimum [maxOutputChars]).
+  String _out = '';
+
+  /// Output yang belum dipapar — dikumpul dan dipapar setiap 100 ms supaya
+  /// UI tidak dibina semula untuk setiap kepingan kecil.
+  final _pending = StringBuffer();
+  Timer? _flushTimer;
+  bool _truncated = false;
   final _scroll = ScrollController();
   bool _running = false;
   bool _stopped = false;
@@ -610,6 +658,7 @@ class _RunScreenState extends State<RunScreen> {
   void dispose() {
     // Keluar dari skrin → hentikan arahan dan tutup sambungan.
     _run?.cancel();
+    _flushTimer?.cancel();
     _scroll.dispose();
     super.dispose();
   }
@@ -665,6 +714,10 @@ class _RunScreenState extends State<RunScreen> {
     return true;
   }
 
+  /// Pengguna berada di (atau hampir) bahagian bawah output?
+  bool get _atBottom =>
+      !_scroll.hasClients || _scroll.position.extentAfter < 48;
+
   void _scrollDown() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (_scroll.hasClients) {
@@ -673,11 +726,37 @@ class _RunScreenState extends State<RunScreen> {
     });
   }
 
+  void _onOutput(String text) {
+    _pending.write(text);
+    _flushTimer ??= Timer(const Duration(milliseconds: 100), _flush);
+  }
+
+  /// Pindah output tertangguh ke skrin. Auto-scroll hanya jika pengguna
+  /// memang di bahagian bawah (supaya boleh tatal ke atas untuk membaca).
+  void _flush() {
+    _flushTimer?.cancel();
+    _flushTimer = null;
+    if (!mounted || _pending.isEmpty) return;
+    final follow = _atBottom;
+    setState(() {
+      final all = _out + _pending.toString();
+      _pending.clear();
+      final tail = keepTail(all, maxOutputChars);
+      if (tail != null) _truncated = true;
+      _out = tail ?? all;
+    });
+    if (follow) _scrollDown();
+  }
+
   Future<void> _start() async {
     final run = SshRun();
     _run = run;
+    _flushTimer?.cancel();
+    _flushTimer = null;
+    _pending.clear();
     setState(() {
-      _out.clear();
+      _out = '';
+      _truncated = false;
       _running = true;
       _stopped = false;
       _exit = null;
@@ -688,11 +767,7 @@ class _RunScreenState extends State<RunScreen> {
         server: widget.server,
         command: widget.command.command,
         handle: run,
-        onOutput: (t) {
-          if (!mounted) return;
-          setState(() => _out.write(t));
-          _scrollDown();
-        },
+        onOutput: _onOutput,
         onTrustHost: _askTrustHost,
       );
       if (mounted) setState(() => _exit = code);
@@ -701,6 +776,7 @@ class _RunScreenState extends State<RunScreen> {
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
     } finally {
+      _flush(); // papar baki output sebelum status akhir
       if (mounted) setState(() => _running = false);
     }
   }
@@ -735,7 +811,7 @@ class _RunScreenState extends State<RunScreen> {
             tooltip: 'Salin output',
             icon: const Icon(Icons.copy),
             onPressed: () {
-              Clipboard.setData(ClipboardData(text: _out.toString()));
+              Clipboard.setData(ClipboardData(text: _out));
               ScaffoldMessenger.of(context).showSnackBar(
                   const SnackBar(content: Text('Output disalin')));
             },
@@ -774,6 +850,14 @@ class _RunScreenState extends State<RunScreen> {
                   const SizedBox(height: 8),
                   Text(_error!, style: TextStyle(color: scheme.error)),
                 ],
+                if (_truncated) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    'Output panjang — hanya ${maxOutputChars ~/ 1024} KB '
+                    'terakhir dipapar.',
+                    style: TextStyle(fontSize: 12, color: scheme.outline),
+                  ),
+                ],
               ],
             ),
           ),
@@ -784,7 +868,7 @@ class _RunScreenState extends State<RunScreen> {
                 controller: _scroll,
                 padding: const EdgeInsets.all(12),
                 child: SelectableText(
-                  _out.isEmpty && !_running ? '(tiada output)' : _out.toString(),
+                  _out.isEmpty && !_running ? '(tiada output)' : _out,
                   style: const TextStyle(
                     fontFamily: 'monospace',
                     fontSize: 13,

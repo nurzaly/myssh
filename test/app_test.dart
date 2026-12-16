@@ -1,9 +1,27 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:ssh_butang/main.dart';
 import 'package:ssh_butang/models.dart';
 import 'package:ssh_butang/repo.dart';
 import 'package:ssh_butang/screens.dart';
+
+/// Storage palsu yang lambat (seperti Keystore pada telefon sebenar).
+void slowStorage(WidgetTester t, {int ms = 100}) {
+  t.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+    const MethodChannel('plugins.it_nomads.com/flutter_secure_storage'),
+    (call) => Future.delayed(Duration(milliseconds: ms), () => null),
+  );
+}
+
+Server sampleServer() => Server(
+      id: 's1',
+      name: 'VPS Ujian',
+      host: '10.0.0.1',
+      username: 'deploy',
+      password: 'x',
+      commands: presetCommands(),
+    );
 
 /// Tetapkan keadaan repo terus (tanpa baca storage sebenar).
 void setRepo({List<Server> servers = const [], String? loadError}) {
@@ -16,16 +34,7 @@ void setRepo({List<Server> servers = const [], String? loadError}) {
 void main() {
   testWidgets('senarai server, butang arahan dan borang arahan dipaparkan',
       (t) async {
-    setRepo(servers: [
-      Server(
-        id: 's1',
-        name: 'VPS Ujian',
-        host: '10.0.0.1',
-        username: 'deploy',
-        password: 'x',
-        commands: presetCommands(),
-      ),
-    ]);
+    setRepo(servers: [sampleServer()]);
     await t.pumpWidget(const App());
     expect(find.text('SSH Butang'), findsOneWidget);
     expect(find.text('VPS Ujian'), findsOneWidget);
@@ -50,9 +59,9 @@ void main() {
 
   test('simpanan disekat bila storage gagal dibaca', () async {
     setRepo(loadError: 'ujian');
-    expect(
-      () => ServerRepo.instance.upsert(
-          Server(id: 'x', name: 'x', host: 'h', username: 'u')),
+    await expectLater(
+      ServerRepo.instance
+          .upsert(Server(id: 'x', name: 'x', host: 'h', username: 'u')),
       throwsStateError,
     );
     expect(ServerRepo.instance.servers, isEmpty);
@@ -71,5 +80,78 @@ void main() {
     );
     final r = Server.fromJson(s.toJson());
     expect(r.toJson(), s.toJson());
+  });
+
+  testWidgets('tekan Simpan dua kali: server baru hanya dicipta sekali',
+      (t) async {
+    slowStorage(t);
+    setRepo();
+    await t.pumpWidget(const App());
+    await t.tap(find.byIcon(Icons.add));
+    await t.pumpAndSettle();
+    final f = find.byType(TextFormField);
+    await t.enterText(f.at(0), 'A'); // nama
+    await t.enterText(f.at(1), 'h'); // host
+    await t.enterText(f.at(3), 'u'); // username
+    await t.enterText(f.at(4), 'p'); // password
+    await t.ensureVisible(find.text('Simpan'));
+    await t.tap(find.text('Simpan'));
+    await t.pump(const Duration(milliseconds: 30));
+    await t.tap(find.text('Simpan'), warnIfMissed: false);
+    await t.pumpAndSettle();
+    expect(ServerRepo.instance.servers, hasLength(1));
+    expect(find.text('SSH Butang'), findsOneWidget); // skrin utama kekal
+  });
+
+  testWidgets('tekan Simpan dua kali: arahan baru hanya dicipta sekali',
+      (t) async {
+    slowStorage(t);
+    setRepo(servers: [sampleServer()]);
+    final before = ServerRepo.instance.servers.single.commands.length;
+    await t.pumpWidget(const App());
+    await t.tap(find.text('VPS Ujian'));
+    await t.pumpAndSettle();
+    await t.tap(find.byIcon(Icons.add));
+    await t.pumpAndSettle();
+    final f = find.byType(TextFormField);
+    await t.enterText(f.at(0), 'Deploy');
+    await t.enterText(f.at(1), 'echo ok');
+    await t.tap(find.text('Simpan'));
+    await t.pump(const Duration(milliseconds: 30));
+    await t.tap(find.text('Simpan'), warnIfMissed: false);
+    await t.pumpAndSettle();
+    expect(ServerRepo.instance.servers.single.commands, hasLength(before + 1));
+    expect(find.text('Deploy'), findsOneWidget); // skrin butang arahan kekal
+  });
+
+  testWidgets('port di luar 1–65535 ditolak', (t) async {
+    setRepo();
+    await t.pumpWidget(const App());
+    await t.tap(find.byIcon(Icons.add));
+    await t.pumpAndSettle();
+    await t.enterText(find.byType(TextFormField).at(2), '99999');
+    await t.ensureVisible(find.text('Simpan'));
+    await t.tap(find.text('Simpan'));
+    await t.pump();
+    expect(find.text('Port 1–65535'), findsOneWidget);
+    expect(ServerRepo.instance.servers, isEmpty);
+  });
+
+  test('validatePort', () {
+    expect(validatePort('22'), isNull);
+    expect(validatePort(' 65535 '), isNull);
+    for (final v in ['0', '-5', '65536', 'abc', '', null]) {
+      expect(validatePort(v), isNotNull, reason: '$v');
+    }
+  });
+
+  test('keepTail: potong pada permulaan baris, simpan bahagian akhir', () {
+    expect(keepTail('pendek', 100), isNull);
+    final text = List.generate(1000, (i) => 'baris $i').join('\n');
+    final tail = keepTail(text, 500)!;
+    expect(tail.length, lessThanOrEqualTo(500));
+    expect(tail, startsWith('baris '));
+    expect(tail, endsWith('baris 999'));
+    expect(keepTail('x' * 1000, 10), 'x' * 10); // tiada baris baru
   });
 }

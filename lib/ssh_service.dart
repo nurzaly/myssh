@@ -13,11 +13,13 @@ class SshRun {
   SSHSocket? _socket;
   SSHClient? _client;
   SSHSession? _session;
+  bool _finished = false;
 
   bool get isCancelled => _cancelled.isCompleted;
 
+  /// Hentikan arahan. Tiada kesan jika larian sudah tamat.
   void cancel() {
-    if (isCancelled) return;
+    if (_finished || isCancelled) return;
     _cancelled.complete();
     final session = _session;
     if (session == null) {
@@ -170,7 +172,10 @@ class SshService {
     } finally {
       // Jika dihentikan, SshRun.cancel() tutup sambungan selepas isyarat
       // TERM sempat dihantar.
-      if (!run.isCancelled) client.close();
+      if (!run.isCancelled) {
+        run._finished = true;
+        client.close();
+      }
     }
   }
 }
