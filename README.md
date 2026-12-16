@@ -8,24 +8,30 @@ App Android untuk jalankan arahan SSH dengan sekali tekan butang.
 - Pengesahan sebelum jalankan arahan berisiko
 - Output langsung (stdout + stderr) dan exit code, boleh salin
 - Semua data disimpan dalam Android Keystore (flutter_secure_storage)
-- Host key disimpan kali pertama; sambungan ditolak jika ia berubah (lindungi daripada MITM)
+- Host key (SHA-256) disahkan oleh anda kali pertama; sambungan ditolak jika ia berubah (lindungi daripada MITM)
+- Butang Henti untuk arahan yang lama (cth. `tail -f`); sambungan ditutup bila keluar dari skrin output
+- Login password menyokong kaedah `password` dan `keyboard-interactive`
 
 ## Build
 
 ### Cara A: Codemagic (tanpa Flutter di PC)
 1. Push folder ini ke repo GitHub baru (cth: `nurzaly/ssh-butang`).
 2. Tambah repo itu dalam Codemagic, pilih workflow `android-apk`.
-3. Codemagic akan jana folder `android/`, tambah kebenaran INTERNET dan build APK.
+3. Codemagic akan jana folder `android/`, tambah kebenaran INTERNET, matikan auto-backup dan build APK.
 
 ### Cara B: Di PC
 ```bash
 flutter create --org my.nurzaly --project-name ssh_butang --platforms android .
 rm -rf test
 ```
-Tambah baris ini dalam `android/app/src/main/AndroidManifest.xml`, di atas `<application`:
-```xml
-<uses-permission android:name="android.permission.INTERNET"/>
-```
+Dalam `android/app/src/main/AndroidManifest.xml`:
+1. Tambah baris ini di atas `<application`:
+   ```xml
+   <uses-permission android:name="android.permission.INTERNET"/>
+   ```
+2. Tambah atribut `android:allowBackup="false"` pada tag `<application ...>`.
+   Data app disulitkan dengan kunci Android Keystore yang tidak ikut backup,
+   jadi data yang dipulihkan ke telefon lain tidak boleh dibaca.
 Kemudian:
 ```bash
 flutter pub get

@@ -7,6 +7,39 @@ import 'ssh_service.dart';
 
 String newId() => DateTime.now().microsecondsSinceEpoch.toString();
 
+/// Simpan ke repo; jika gagal, tunjuk mesej dan pulangkan false.
+Future<bool> _trySave(BuildContext context, Future<void> Function() op) async {
+  try {
+    await op();
+    return true;
+  } catch (e) {
+    if (context.mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Gagal simpan: $e')));
+    }
+    return false;
+  }
+}
+
+Future<bool> _confirm(BuildContext context,
+    {required String title, String? body, required String action}) async {
+  final ok = await showDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: Text(title),
+      content: body == null ? null : Text(body),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Batal')),
+        FilledButton(
+            onPressed: () => Navigator.pop(ctx, true), child: Text(action)),
+      ],
+    ),
+  );
+  return ok == true;
+}
+
 /// Arahan contoh yang ditambah automatik untuk server baru.
 List<SshCommand> presetCommands() => [
       SshCommand(id: '${newId()}1', label: 'Uptime', command: 'uptime'),
@@ -25,25 +58,69 @@ List<SshCommand> presetCommands() => [
 class ServerListScreen extends StatelessWidget {
   const ServerListScreen({super.key});
 
+  Future<void> _reset(BuildContext context) async {
+    final ok = await _confirm(
+      context,
+      title: 'Padam semua data?',
+      body: 'Data tersimpan tidak dapat dibaca (contohnya selepas pindah '
+          'telefon). Semua server dan arahan akan dipadam dan anda perlu '
+          'menambahnya semula.',
+      action: 'Padam semua',
+    );
+    if (ok) await ServerRepo.instance.resetStorage();
+  }
+
+  Widget _errorView(BuildContext context, ServerRepo repo) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Icon(Icons.error_outline,
+              size: 48, color: Theme.of(context).colorScheme.error),
+          const SizedBox(height: 12),
+          const Text('Data tersimpan tidak dapat dibaca.',
+              style: TextStyle(fontWeight: FontWeight.bold)),
+          const SizedBox(height: 8),
+          Text(repo.loadError!,
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 12)),
+          const SizedBox(height: 16),
+          FilledButton.icon(
+            onPressed: repo.load,
+            icon: const Icon(Icons.refresh),
+            label: const Text('Cuba lagi'),
+          ),
+          TextButton(
+            onPressed: () => _reset(context),
+            child: const Text('Padam semua data & mula semula'),
+          ),
+        ]),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final repo = ServerRepo.instance;
-    return Scaffold(
-      appBar: AppBar(title: const Text('SSH Butang')),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: () => Navigator.push(
-          context,
-          MaterialPageRoute(builder: (_) => const ServerFormScreen()),
-        ),
-        icon: const Icon(Icons.add),
-        label: const Text('Server'),
-      ),
-      body: ListenableBuilder(
-        listenable: repo,
-        builder: (context, _) {
+    return ListenableBuilder(
+      listenable: repo,
+      builder: (context, _) => Scaffold(
+        appBar: AppBar(title: const Text('SSH Butang')),
+        floatingActionButton: !repo.loaded || repo.loadError != null
+            ? null
+            : FloatingActionButton.extended(
+                onPressed: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const ServerFormScreen()),
+                ),
+                icon: const Icon(Icons.add),
+                label: const Text('Server'),
+              ),
+        body: Builder(builder: (context) {
           if (!repo.loaded) {
             return const Center(child: CircularProgressIndicator());
           }
+          if (repo.loadError != null) return _errorView(context, repo);
           if (repo.servers.isEmpty) {
             return const Center(
               child: Text('Belum ada server.\nTekan + untuk tambah.',
@@ -68,7 +145,7 @@ class ServerListScreen extends StatelessWidget {
               );
             },
           );
-        },
+        }),
       ),
     );
   }
@@ -82,23 +159,11 @@ class CommandsScreen extends StatelessWidget {
 
   Future<void> _run(BuildContext context, Server s, SshCommand c) async {
     if (c.confirm) {
-      final ok = await showDialog<bool>(
-        context: context,
-        builder: (ctx) => AlertDialog(
-          title: Text('Jalankan "${c.label}"?'),
-          content: Text(c.command,
-              style: const TextStyle(fontFamily: 'monospace')),
-          actions: [
-            TextButton(
-                onPressed: () => Navigator.pop(ctx, false),
-                child: const Text('Batal')),
-            FilledButton(
-                onPressed: () => Navigator.pop(ctx, true),
-                child: const Text('Jalankan')),
-          ],
-        ),
-      );
-      if (ok != true) return;
+      final ok = await _confirm(context,
+          title: 'Jalankan "${c.label}"?',
+          body: c.command,
+          action: 'Jalankan');
+      if (!ok) return;
     }
     if (!context.mounted) return;
     Navigator.push(
@@ -131,8 +196,15 @@ class CommandsScreen extends StatelessWidget {
             builder: (_) => CommandFormScreen(serverId: s.id, command: c)),
       );
     } else if (action == 'delete') {
-      s.commands.removeWhere((x) => x.id == c.id);
-      await ServerRepo.instance.upsert(s);
+      final ok = await _confirm(context,
+          title: 'Padam butang "${c.label}"?', action: 'Padam');
+      if (!ok || !context.mounted) return;
+      final i = s.commands.indexWhere((x) => x.id == c.id);
+      if (i < 0) return;
+      s.commands.removeAt(i);
+      final saved =
+          await _trySave(context, () => ServerRepo.instance.upsert(s));
+      if (!saved) s.commands.insert(i, c);
     }
   }
 
@@ -249,6 +321,14 @@ class _ServerFormScreenState extends State<ServerFormScreen> {
 
   bool get _editing => widget.server != null;
 
+  @override
+  void dispose() {
+    for (final c in [_name, _host, _port, _user, _pass, _key, _phrase]) {
+      c.dispose();
+    }
+    super.dispose();
+  }
+
   Future<void> _save() async {
     if (!_form.currentState!.validate()) return;
     final old = widget.server;
@@ -270,29 +350,19 @@ class _ServerFormScreenState extends State<ServerFormScreen> {
       hostFingerprint: _fingerprint,
       commands: old?.commands ?? presetCommands(),
     );
-    await ServerRepo.instance.upsert(s);
-    if (mounted) Navigator.pop(context);
+    final ok = await _trySave(context, () => ServerRepo.instance.upsert(s));
+    if (ok && mounted) Navigator.pop(context);
   }
 
   Future<void> _delete() async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('Padam server ini?'),
-        content: const Text('Semua butang arahannya juga akan dipadam.'),
-        actions: [
-          TextButton(
-              onPressed: () => Navigator.pop(ctx, false),
-              child: const Text('Batal')),
-          FilledButton(
-              onPressed: () => Navigator.pop(ctx, true),
-              child: const Text('Padam')),
-        ],
-      ),
-    );
-    if (ok != true) return;
-    await ServerRepo.instance.remove(widget.server!.id);
-    if (mounted) Navigator.popUntil(context, (r) => r.isFirst);
+    final ok = await _confirm(context,
+        title: 'Padam server ini?',
+        body: 'Semua butang arahannya juga akan dipadam.',
+        action: 'Padam');
+    if (!ok || !mounted) return;
+    final done = await _trySave(
+        context, () => ServerRepo.instance.remove(widget.server!.id));
+    if (done && mounted) Navigator.popUntil(context, (r) => r.isFirst);
   }
 
   String? _required(String? v) =>
@@ -425,27 +495,39 @@ class _CommandFormScreenState extends State<CommandFormScreen> {
   final _form = GlobalKey<FormState>();
   late final _label = TextEditingController(text: widget.command?.label);
   late final _cmd = TextEditingController(text: widget.command?.command);
-  late bool _confirm = widget.command?.confirm ?? false;
+  late bool _needConfirm = widget.command?.confirm ?? false;
+
+  @override
+  void dispose() {
+    _label.dispose();
+    _cmd.dispose();
+    super.dispose();
+  }
 
   Future<void> _save() async {
     if (!_form.currentState!.validate()) return;
     final s = ServerRepo.instance.byId(widget.serverId);
     if (s == null) return;
-    final existing = widget.command;
-    if (existing != null) {
-      existing
-        ..label = _label.text.trim()
-        ..command = _cmd.text.trim()
-        ..confirm = _confirm;
+    final updated = SshCommand(
+      id: widget.command?.id ?? newId(),
+      label: _label.text.trim(),
+      command: _cmd.text.trim(),
+      confirm: _needConfirm,
+    );
+    final before = List<SshCommand>.of(s.commands);
+    final i = s.commands.indexWhere((x) => x.id == updated.id);
+    if (i >= 0) {
+      s.commands[i] = updated;
     } else {
-      s.commands.add(SshCommand(
-        id: newId(),
-        label: _label.text.trim(),
-        command: _cmd.text.trim(),
-        confirm: _confirm,
-      ));
+      s.commands.add(updated);
     }
-    await ServerRepo.instance.upsert(s);
+    final ok = await _trySave(context, () => ServerRepo.instance.upsert(s));
+    if (!ok) {
+      s.commands
+        ..clear()
+        ..addAll(before);
+      return;
+    }
     if (mounted) Navigator.pop(context);
   }
 
@@ -482,8 +564,8 @@ class _CommandFormScreenState extends State<CommandFormScreen> {
               contentPadding: EdgeInsets.zero,
               title: const Text('Minta pengesahan sebelum jalan'),
               subtitle: const Text('Untuk arahan berisiko (restart, delete, deploy)'),
-              value: _confirm,
-              onChanged: (v) => setState(() => _confirm = v),
+              value: _needConfirm,
+              onChanged: (v) => setState(() => _needConfirm = v),
             ),
             const SizedBox(height: 24),
             FilledButton.icon(
@@ -513,13 +595,74 @@ class _RunScreenState extends State<RunScreen> {
   final _out = StringBuffer();
   final _scroll = ScrollController();
   bool _running = false;
+  bool _stopped = false;
   int? _exit;
   String? _error;
+  SshRun? _run;
 
   @override
   void initState() {
     super.initState();
     _start();
+  }
+
+  @override
+  void dispose() {
+    // Keluar dari skrin → hentikan arahan dan tutup sambungan.
+    _run?.cancel();
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  void _stop() {
+    _run?.cancel();
+  }
+
+  Future<bool> _askTrustHost(String fp) async {
+    if (!mounted) return false;
+    final s = widget.server;
+    final ok = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Server baru — percayai host key?'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('${s.host}:${s.port}'),
+            const SizedBox(height: 8),
+            const Text('Cap jari:'),
+            SelectableText(fp,
+                style: const TextStyle(fontFamily: 'monospace', fontSize: 11)),
+            const SizedBox(height: 8),
+            const Text(
+              'Bandingkan dengan output arahan ini di server:\n'
+              'for f in /etc/ssh/ssh_host_*_key.pub; do ssh-keygen -lf \$f; done',
+              style: TextStyle(fontSize: 12),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Tolak')),
+          FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Percaya')),
+        ],
+      ),
+    );
+    if (ok != true) return false;
+    final previous = s.hostFingerprint;
+    s.hostFingerprint = fp;
+    try {
+      await ServerRepo.instance.upsert(s);
+    } catch (e) {
+      // Gagal simpan: masih boleh sambung kali ini, tapi akan ditanya lagi.
+      s.hostFingerprint = previous;
+    }
+    return true;
   }
 
   void _scrollDown() {
@@ -531,9 +674,12 @@ class _RunScreenState extends State<RunScreen> {
   }
 
   Future<void> _start() async {
+    final run = SshRun();
+    _run = run;
     setState(() {
       _out.clear();
       _running = true;
+      _stopped = false;
       _exit = null;
       _error = null;
     });
@@ -541,17 +687,17 @@ class _RunScreenState extends State<RunScreen> {
       final code = await SshService.run(
         server: widget.server,
         command: widget.command.command,
+        handle: run,
         onOutput: (t) {
           if (!mounted) return;
           setState(() => _out.write(t));
           _scrollDown();
         },
-        onTrustHost: (fp) async {
-          widget.server.hostFingerprint = fp;
-          await ServerRepo.instance.upsert(widget.server);
-        },
+        onTrustHost: _askTrustHost,
       );
       if (mounted) setState(() => _exit = code);
+    } on SshCancelled {
+      if (mounted) setState(() => _stopped = true);
     } catch (e) {
       if (mounted) setState(() => _error = '$e');
     } finally {
@@ -567,6 +713,9 @@ class _RunScreenState extends State<RunScreen> {
     if (_running) {
       status = 'Menjalankan…';
       color = scheme.primary;
+    } else if (_stopped) {
+      status = '■ Dihentikan';
+      color = Colors.orange;
     } else if (_error != null) {
       status = 'Ralat';
       color = scheme.error;
@@ -591,11 +740,18 @@ class _RunScreenState extends State<RunScreen> {
                   const SnackBar(content: Text('Output disalin')));
             },
           ),
-          IconButton(
-            tooltip: 'Jalankan semula',
-            icon: const Icon(Icons.refresh),
-            onPressed: _running ? null : _start,
-          ),
+          if (_running)
+            IconButton(
+              tooltip: 'Henti',
+              icon: const Icon(Icons.stop_circle_outlined),
+              onPressed: _stop,
+            )
+          else
+            IconButton(
+              tooltip: 'Jalankan semula',
+              icon: const Icon(Icons.refresh),
+              onPressed: _start,
+            ),
         ],
       ),
       body: Column(
