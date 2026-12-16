@@ -12,12 +12,16 @@ workflows:
             flutter create --org my.nurzaly --project-name ssh_butang --platforms android .
             rm -rf test
           fi
-      - name: Tambah kebenaran INTERNET
+      - name: Tambah kebenaran INTERNET & matikan auto-backup
         script: |
           M=android/app/src/main/AndroidManifest.xml
           grep -q "android.permission.INTERNET" "$M" || \
             perl -0pi -e 's|<application|<uses-permission android:name="android.permission.INTERNET"/>\n    <application|' "$M"
-          grep -n "INTERNET" "$M"
+          # Data disulitkan dengan kunci Keystore yang tidak ikut backup;
+          # jika dipulihkan ke telefon lain ia tidak boleh dibaca.
+          grep -q "android:allowBackup" "$M" || \
+            perl -0pi -e 's|<application|<application\n        android:allowBackup="false"|' "$M"
+          grep -n "INTERNET\|allowBackup" "$M"
       - name: Ambil pakej
         script: flutter pub get
       - name: Build APK

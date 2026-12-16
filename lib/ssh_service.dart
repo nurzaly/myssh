@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -5,56 +6,138 @@ import 'package:dartssh2/dartssh2.dart';
 
 import 'models.dart';
 
+/// Pemegang untuk satu larian arahan — panggil [cancel] untuk hentikan
+/// arahan dan tutup sambungan SSH.
+class SshRun {
+  final _cancelled = Completer<void>();
+  SSHSocket? _socket;
+  SSHClient? _client;
+  SSHSession? _session;
+
+  bool get isCancelled => _cancelled.isCompleted;
+
+  void cancel() {
+    if (isCancelled) return;
+    _cancelled.complete();
+    final session = _session;
+    if (session == null) {
+      _closeConnection();
+      return;
+    }
+    // Minta server hentikan proses dahulu (tanpa isyarat, proses yang
+    // tidak menulis output boleh terus berjalan selepas sambungan ditutup),
+    // kemudian tutup sambungan.
+    try {
+      session.kill(SSHSignal.TERM);
+    } catch (_) {}
+    Timer(const Duration(milliseconds: 500), _closeConnection);
+  }
+
+  void _closeConnection() {
+    _client?.close();
+    _socket?.destroy();
+  }
+}
+
+class SshCancelled implements Exception {
+  @override
+  String toString() => 'Dihentikan oleh pengguna.';
+}
+
 class SshService {
-  static String _hex(Uint8List b) =>
+  /// Format lama (versi 1.0.0): hex bagi bait cap jari.
+  static String _legacyHex(Uint8List b) =>
       b.map((x) => x.toRadixString(16).padLeft(2, '0')).join(':');
+
+  /// dartssh2 memberi cap jari sebagai teks `SHA256:<base64>`, sama seperti
+  /// output `ssh-keygen -lf`. Jika bukan teks, guna hex.
+  static String _fingerprint(Uint8List b) {
+    try {
+      final s = utf8.decode(b);
+      if (s.startsWith('SHA256:') || s.startsWith('MD5:')) return s;
+    } catch (_) {}
+    return _legacyHex(b);
+  }
 
   /// Sambung ke server, jalankan [command], hantar output secara langsung
   /// ke [onOutput]. Pulangkan exit code.
   ///
-  /// Host key: kali pertama, cap jari disimpan melalui [onTrustHost].
-  /// Selepas itu, jika cap jari berubah, sambungan ditolak (elak MITM).
+  /// Host key: kali pertama, [onTrustHost] dipanggil dengan cap jari;
+  /// sambungan diteruskan hanya jika ia pulangkan `true`. Selepas itu,
+  /// jika cap jari berubah, sambungan ditolak (elak MITM).
   static Future<int?> run({
     required Server server,
     required String command,
     required void Function(String text) onOutput,
-    required Future<void> Function(String fingerprint) onTrustHost,
+    required Future<bool> Function(String fingerprint) onTrustHost,
+    SshRun? handle,
   }) async {
+    final run = handle ?? SshRun();
+
+    final hasPassword = (server.password ?? '').isNotEmpty;
+    final hasKey = (server.privateKey ?? '').isNotEmpty;
+
+    // Baca private key dahulu supaya ralat key/passphrase jelas dan tiada
+    // socket dibuka sia-sia.
+    List<SSHKeyPair>? identities;
+    if (hasKey) {
+      try {
+        identities = SSHKeyPair.fromPem(
+          server.privateKey!,
+          (server.passphrase ?? '').isEmpty ? null : server.passphrase,
+        );
+      } catch (e) {
+        throw Exception(
+          'Private key tidak dapat dibaca. Semak format PEM dan passphrase.\n'
+          '($e)',
+        );
+      }
+    }
+
     final socket = await SSHSocket.connect(
       server.host,
       server.port,
       timeout: const Duration(seconds: 10),
     );
+    run._socket = socket;
+    if (run.isCancelled) {
+      socket.destroy();
+      throw SshCancelled();
+    }
 
     String? mismatch;
-    final hasPassword = (server.password ?? '').isNotEmpty;
-    final hasKey = (server.privateKey ?? '').isNotEmpty;
+    bool rejectedByUser = false;
 
     final client = SSHClient(
       socket,
       username: server.username,
+      identities: identities,
       onPasswordRequest: hasPassword ? () => server.password! : null,
-      identities: hasKey
-          ? SSHKeyPair.fromPem(
-              server.privateKey!,
-              (server.passphrase ?? '').isEmpty ? null : server.passphrase,
-            )
+      // Sesetengah server hanya benarkan "keyboard-interactive" untuk
+      // login password — jawab setiap soalan dengan password.
+      onUserInfoRequest: hasPassword
+          ? (req) => req.prompts.map((_) => server.password!).toList()
           : null,
       onVerifyHostKey: (type, fingerprint) async {
-        final fp = _hex(fingerprint);
-        if (server.hostFingerprint == null) {
-          await onTrustHost(fp);
-          return true;
+        final fp = _fingerprint(fingerprint);
+        final stored = server.hostFingerprint;
+        if (stored == null) {
+          final ok = await onTrustHost(fp);
+          if (!ok) rejectedByUser = true;
+          return ok;
         }
-        if (server.hostFingerprint == fp) return true;
+        if (stored == fp || stored == _legacyHex(fingerprint)) return true;
         mismatch = fp;
         return false;
       },
     );
+    run._client = client;
 
-    try {
+    Future<int?> work() async {
       await client.authenticated;
       final session = await client.execute(command);
+      run._session = session;
+      if (run.isCancelled) session.kill(SSHSignal.TERM);
       const decoder = Utf8Decoder(allowMalformed: true);
       await Future.wait([
         decoder.bind(session.stdout).forEach(onOutput),
@@ -62,7 +145,18 @@ class SshService {
       ]);
       await session.done;
       return session.exitCode;
+    }
+
+    try {
+      return await Future.any<int?>([
+        work(),
+        run._cancelled.future.then<int?>((_) => throw SshCancelled()),
+      ]);
     } catch (e) {
+      if (run.isCancelled) throw SshCancelled();
+      if (rejectedByUser) {
+        throw Exception('Host key tidak dipercayai — sambungan dibatalkan.');
+      }
       if (mismatch != null) {
         throw Exception(
           'Host key server telah BERUBAH!\n'
@@ -74,7 +168,9 @@ class SshService {
       }
       rethrow;
     } finally {
-      client.close();
+      // Jika dihentikan, SshRun.cancel() tutup sambungan selepas isyarat
+      // TERM sempat dihantar.
+      if (!run.isCancelled) client.close();
     }
   }
 }

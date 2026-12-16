@@ -19,19 +19,48 @@ class ServerRepo extends ChangeNotifier {
   List<Server> servers = [];
   bool loaded = false;
 
+  /// Ralat semasa baca storage. Selagi ini bukan null, app TIDAK akan
+  /// menyimpan apa-apa supaya data asal tidak ditulis ganti.
+  String? loadError;
+
   Future<void> load() async {
+    loaded = false;
+    loadError = null;
+    notifyListeners();
     try {
       final raw = await _storage.read(key: _key);
-      if (raw != null) {
-        servers = (jsonDecode(raw) as List)
-            .map((e) => Server.fromJson(Map<String, dynamic>.from(e)))
-            .toList();
-      }
+      servers = raw == null
+          ? []
+          : (jsonDecode(raw) as List)
+              .map((e) => Server.fromJson(Map<String, dynamic>.from(e)))
+              .toList();
     } catch (e) {
       debugPrint('Gagal baca storage: $e');
+      servers = [];
+      loadError = '$e';
     }
     loaded = true;
     notifyListeners();
+  }
+
+  /// Padam semua data tersimpan (guna hanya bila storage rosak).
+  Future<void> resetStorage() async {
+    try {
+      await _storage.deleteAll();
+    } catch (e) {
+      debugPrint('Gagal padam storage: $e');
+    }
+    servers = [];
+    loadError = null;
+    loaded = true;
+    notifyListeners();
+  }
+
+  void _ensureWritable() {
+    if (!loaded || loadError != null) {
+      throw StateError(
+          'Storage belum dibaca dengan betul — simpanan dibatalkan.');
+    }
   }
 
   Future<void> _save() async {
@@ -50,6 +79,7 @@ class ServerRepo extends ChangeNotifier {
   }
 
   Future<void> upsert(Server s) async {
+    _ensureWritable();
     final i = servers.indexWhere((e) => e.id == s.id);
     if (i >= 0) {
       servers[i] = s;
@@ -60,6 +90,7 @@ class ServerRepo extends ChangeNotifier {
   }
 
   Future<void> remove(String id) async {
+    _ensureWritable();
     servers.removeWhere((s) => s.id == id);
     await _save();
   }
