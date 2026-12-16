@@ -19,12 +19,12 @@ Perlu Flutter 3.47 atau lebih baru (UI guna pakej `material_ui`).
 ### Cara A: Codemagic (tanpa Flutter di PC)
 1. Push folder ini ke repo GitHub baru (cth: `nurzaly/ssh-butang`).
 2. Tambah repo itu dalam Codemagic, pilih workflow `android-apk`.
-3. Codemagic akan jana folder `android/`, tambah kebenaran INTERNET, matikan auto-backup dan build APK.
+3. Codemagic akan jana folder `android/`, tambah kebenaran INTERNET, matikan auto-backup, jalankan ujian dan build APK.
 
 ### Cara B: Di PC
 ```bash
 flutter create --org my.nurzaly --project-name ssh_butang --platforms android .
-rm -rf test
+rm -f test/widget_test.dart
 ```
 Dalam `android/app/src/main/AndroidManifest.xml`:
 1. Tambah baris ini di atas `<application`:
@@ -37,6 +37,7 @@ Dalam `android/app/src/main/AndroidManifest.xml`:
 Kemudian:
 ```bash
 flutter pub get
+flutter test
 flutter build apk --release
 ```
 

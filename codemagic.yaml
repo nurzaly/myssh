@@ -10,7 +10,7 @@ workflows:
         script: |
           if [ ! -d android ]; then
             flutter create --org my.nurzaly --project-name ssh_butang --platforms android .
-            rm -rf test
+            rm -f test/widget_test.dart   # contoh dari template; ujian kita di test/app_test.dart
           fi
       - name: Tambah kebenaran INTERNET & matikan auto-backup
         script: |
@@ -24,6 +24,8 @@ workflows:
           grep -n "INTERNET\|allowBackup" "$M"
       - name: Ambil pakej
         script: flutter pub get
+      - name: Ujian
+        script: flutter test
       - name: Build APK
         script: flutter build apk --release
     artifacts:
