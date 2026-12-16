@@ -14,6 +14,8 @@ App Android untuk jalankan arahan SSH dengan sekali tekan butang.
 
 ## Build
 
+Perlu Flutter 3.47 atau lebih baru (UI guna pakej `material_ui`).
+
 ### Cara A: Codemagic (tanpa Flutter di PC)
 1. Push folder ini ke repo GitHub baru (cth: `nurzaly/ssh-butang`).
 2. Tambah repo itu dalam Codemagic, pilih workflow `android-apk`.
