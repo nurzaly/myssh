@@ -6,13 +6,25 @@ import 'package:ssh_butang/models.dart';
 import 'package:ssh_butang/repo.dart';
 import 'package:ssh_butang/screens.dart';
 
-/// Storage palsu yang lambat (seperti Keystore pada telefon sebenar).
-void slowStorage(WidgetTester t, {int ms = 100}) {
-  t.binding.defaultBinaryMessenger.setMockMethodCallHandler(
-    const MethodChannel('plugins.it_nomads.com/flutter_secure_storage'),
-    (call) => Future.delayed(Duration(milliseconds: ms), () => null),
-  );
+const _storageChannel =
+    MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
+
+/// Pasang storage palsu; dibuang semula selepas ujian.
+void mockStorage(WidgetTester t, Future<Object?> Function(MethodCall) handler) {
+  final messenger = t.binding.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(_storageChannel, handler);
+  addTearDown(() => messenger.setMockMethodCallHandler(_storageChannel, null));
 }
+
+/// Storage palsu yang lambat (seperti Keystore pada telefon sebenar).
+void slowStorage(WidgetTester t, {int ms = 100}) => mockStorage(
+    t, (call) => Future.delayed(Duration(milliseconds: ms), () => null));
+
+/// Storage palsu yang sentiasa gagal menulis.
+void failingStorage(WidgetTester t) => mockStorage(
+    t,
+    (call) async =>
+        throw PlatformException(code: 'Keystore', message: 'gagal tulis'));
 
 Server sampleServer() => Server(
       id: 's1',
@@ -153,5 +165,47 @@ void main() {
     expect(tail, startsWith('baris '));
     expect(tail, endsWith('baris 999'));
     expect(keepTail('x' * 1000, 10), 'x' * 10); // tiada baris baru
+  });
+
+  testWidgets('simpanan gagal: senarai dalam memori dipulihkan', (t) async {
+    failingStorage(t);
+    final original = sampleServer();
+    setRepo(servers: [original]);
+    final repo = ServerRepo.instance;
+
+    await expectLater(
+      repo.upsert(Server(id: 'baru', name: 'B', host: 'h', username: 'u')),
+      throwsA(isA<PlatformException>()),
+    );
+    expect(repo.servers, [original]);
+
+    final edited = Server(id: 's1', name: 'Nama baru', host: 'h', username: 'u');
+    await expectLater(repo.upsert(edited), throwsA(isA<PlatformException>()));
+    expect(repo.servers.single, same(original));
+
+    await expectLater(repo.remove('s1'), throwsA(isA<PlatformException>()));
+    expect(repo.servers, [original]);
+  });
+
+  testWidgets('simpanan gagal di borang: mesej dipapar, tiada server hantu',
+      (t) async {
+    failingStorage(t);
+    setRepo();
+    await t.pumpWidget(const App());
+    await t.tap(find.byIcon(Icons.add));
+    await t.pumpAndSettle();
+    final f = find.byType(TextFormField);
+    await t.enterText(f.at(0), 'A');
+    await t.enterText(f.at(1), 'h');
+    await t.enterText(f.at(3), 'u');
+    await t.enterText(f.at(4), 'p');
+    await t.ensureVisible(find.text('Simpan'));
+    for (var i = 0; i < 2; i++) {
+      await t.tap(find.text('Simpan'));
+      await t.pumpAndSettle();
+    }
+    expect(find.textContaining('Gagal simpan'), findsWidgets);
+    expect(find.text('Server Baru'), findsOneWidget); // borang kekal terbuka
+    expect(ServerRepo.instance.servers, isEmpty);
   });
 }

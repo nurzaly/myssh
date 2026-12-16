@@ -644,7 +644,7 @@ class _RunScreenState extends State<RunScreen> {
   final _scroll = ScrollController();
   bool _running = false;
   bool _stopped = false;
-  int? _exit;
+  SshExit? _exit;
   String? _error;
   SshRun? _run;
 
@@ -763,14 +763,14 @@ class _RunScreenState extends State<RunScreen> {
       _error = null;
     });
     try {
-      final code = await SshService.run(
+      final result = await SshService.run(
         server: widget.server,
         command: widget.command.command,
         handle: run,
         onOutput: _onOutput,
         onTrustHost: _askTrustHost,
       );
-      if (mounted) setState(() => _exit = code);
+      if (mounted) setState(() => _exit = result);
     } on SshCancelled {
       if (mounted) setState(() => _stopped = true);
     } catch (e) {
@@ -795,11 +795,14 @@ class _RunScreenState extends State<RunScreen> {
     } else if (_error != null) {
       status = 'Ralat';
       color = scheme.error;
-    } else if (_exit == 0) {
+    } else if (_exit?.code == 0) {
       status = '✓ Selesai (exit 0)';
       color = Colors.green;
+    } else if (_exit?.signal != null) {
+      status = 'Tamat (isyarat ${_exit!.signal})';
+      color = Colors.orange;
     } else {
-      status = 'Tamat (exit ${_exit ?? '-'})';
+      status = 'Tamat (exit ${_exit?.code ?? '-'})';
       color = Colors.orange;
     }
 

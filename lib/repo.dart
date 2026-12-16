@@ -78,20 +78,29 @@ class ServerRepo extends ChangeNotifier {
     return null;
   }
 
-  Future<void> upsert(Server s) async {
+  /// Ubah senarai dan simpan. Jika simpanan gagal, senarai dalam memori
+  /// dipulihkan supaya ia sentiasa sama dengan yang tersimpan.
+  Future<void> _change(void Function(List<Server> list) edit) async {
     _ensureWritable();
-    final i = servers.indexWhere((e) => e.id == s.id);
-    if (i >= 0) {
-      servers[i] = s;
-    } else {
-      servers.add(s);
+    final before = List<Server>.of(servers);
+    edit(servers);
+    try {
+      await _save();
+    } catch (_) {
+      servers = before;
+      rethrow;
     }
-    await _save();
   }
 
-  Future<void> remove(String id) async {
-    _ensureWritable();
-    servers.removeWhere((s) => s.id == id);
-    await _save();
-  }
+  Future<void> upsert(Server s) => _change((list) {
+        final i = list.indexWhere((e) => e.id == s.id);
+        if (i >= 0) {
+          list[i] = s;
+        } else {
+          list.add(s);
+        }
+      });
+
+  Future<void> remove(String id) =>
+      _change((list) => list.removeWhere((s) => s.id == id));
 }

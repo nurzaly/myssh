@@ -41,6 +41,20 @@ class SshRun {
   }
 }
 
+/// Keputusan larian: exit code, atau nama isyarat jika proses dibunuh
+/// oleh isyarat (contohnya `TERM`, `KILL`).
+class SshExit {
+  final int? code;
+  final String? signal;
+  const SshExit({this.code, this.signal});
+}
+
+/// Buka sambungan TCP ke server (boleh diganti dalam ujian).
+typedef SshConnect = Future<SSHSocket> Function(String host, int port);
+
+Future<SSHSocket> _defaultConnect(String host, int port) =>
+    SSHSocket.connect(host, port, timeout: const Duration(seconds: 10));
+
 class SshCancelled implements Exception {
   @override
   String toString() => 'Dihentikan oleh pengguna.';
@@ -62,17 +76,18 @@ class SshService {
   }
 
   /// Sambung ke server, jalankan [command], hantar output secara langsung
-  /// ke [onOutput]. Pulangkan exit code.
+  /// ke [onOutput]. Pulangkan exit code / isyarat.
   ///
   /// Host key: kali pertama, [onTrustHost] dipanggil dengan cap jari;
   /// sambungan diteruskan hanya jika ia pulangkan `true`. Selepas itu,
   /// jika cap jari berubah, sambungan ditolak (elak MITM).
-  static Future<int?> run({
+  static Future<SshExit> run({
     required Server server,
     required String command,
     required void Function(String text) onOutput,
     required Future<bool> Function(String fingerprint) onTrustHost,
     SshRun? handle,
+    SshConnect connect = _defaultConnect,
   }) async {
     final run = handle ?? SshRun();
 
@@ -96,11 +111,20 @@ class SshService {
       }
     }
 
-    final socket = await SSHSocket.connect(
-      server.host,
-      server.port,
-      timeout: const Duration(seconds: 10),
-    );
+    // Tunggu sambungan ATAU permintaan henti, mana yang dahulu — supaya
+    // Henti berkesan serta-merta walaupun server tidak menjawab.
+    final connecting = connect(server.host, server.port);
+    final SSHSocket socket;
+    try {
+      socket = await Future.any<SSHSocket>([
+        connecting,
+        run._cancelled.future.then<SSHSocket>((_) => throw SshCancelled()),
+      ]);
+    } on SshCancelled {
+      // Jika sambungan siap kemudian, tutup terus.
+      connecting.then((s) => s.destroy(), onError: (_) {});
+      rethrow;
+    }
     run._socket = socket;
     if (run.isCancelled) {
       socket.destroy();
@@ -135,7 +159,7 @@ class SshService {
     );
     run._client = client;
 
-    Future<int?> work() async {
+    Future<SshExit> work() async {
       await client.authenticated;
       final session = await client.execute(command);
       run._session = session;
@@ -146,13 +170,16 @@ class SshService {
         decoder.bind(session.stderr).forEach(onOutput),
       ]);
       await session.done;
-      return session.exitCode;
+      return SshExit(
+        code: session.exitCode,
+        signal: session.exitSignal?.signalName,
+      );
     }
 
     try {
-      return await Future.any<int?>([
+      return await Future.any<SshExit>([
         work(),
-        run._cancelled.future.then<int?>((_) => throw SshCancelled()),
+        run._cancelled.future.then<SshExit>((_) => throw SshCancelled()),
       ]);
     } catch (e) {
       if (run.isCancelled) throw SshCancelled();
